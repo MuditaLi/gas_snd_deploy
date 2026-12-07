@@ -1,11 +1,12 @@
 import subprocess
 import streamlit as st
 import pandas as pd
+import plotly.graph_objects as go
 from datetime import datetime
 from pathlib import Path
 
-pd.set_option('display.float_format', '{:.2f}'.format)
-st.set_page_config(layout="wide")
+pd.set_option('display.float_format', '{:.0f}'.format)
+st.set_page_config(page_title="Gas S&D Weekly", page_icon="🔥", layout="wide")
 
 st.title("Gas S&D Weekly Dashboard")
 
@@ -80,9 +81,23 @@ except Exception as exc:
 
 mon_row = raw_df[raw_df['week'] == 'mon']
 
+# Only show history from this week onward (W-4..W+6). The CSV keeps W-8..W-5;
+# trimming happens at display time only so Save Changes never drops columns.
+FIRST_DISPLAY_WEEK = 'W-4'
+
+
+def trim_weeks(data_frame):
+    cols = [c for c in data_frame.columns if c.startswith('W')]
+    if FIRST_DISPLAY_WEEK not in cols:
+        return data_frame
+    hidden = cols[:cols.index(FIRST_DISPLAY_WEEK)]
+    return data_frame.drop(columns=hidden)
+
+
 # Function to display table with total
 def display_table_with_total(sub_df, title, heatmap=False, key=None):
     st.subheader(title)
+    sub_df = trim_weeks(sub_df)
     if not sub_df.empty:
         # Multiselect for rows to include in total.
         # `key` is namespaced per selected file by the caller: row labels have
@@ -105,10 +120,10 @@ def display_table_with_total(sub_df, title, heatmap=False, key=None):
         total_df = pd.DataFrame([total_row], columns=week_cols_local)
         total_df['week'] = 'Total'
         total_df = total_df[['week'] + week_cols_local]
-        total_df[week_cols_local] = total_df[week_cols_local].round(2)
+        total_df[week_cols_local] = total_df[week_cols_local].round(0)
         
         # Round numeric display values
-        numeric_df[week_cols_local] = numeric_df[week_cols_local].round(2)
+        numeric_df[week_cols_local] = numeric_df[week_cols_local].round(0)
         
         # Combine mon row, numeric rows, and total row
         combined_df = pd.concat([mon_df, numeric_df, total_df], ignore_index=True)
@@ -117,7 +132,7 @@ def display_table_with_total(sub_df, title, heatmap=False, key=None):
             try:
                 if pd.isna(value):
                     return ''
-                return f"{value:.2f}"
+                return f"{value:.0f}"
             except (TypeError, ValueError):
                 return str(value) if value is not None else ''
 
@@ -214,6 +229,7 @@ def is_supply_row(series):
 
 
 def build_summary_table(data_frame):
+    data_frame = trim_weeks(data_frame)
     week_cols = [col for col in data_frame.columns if col.startswith('W')]
     mon_row = data_frame[data_frame['week'] == 'mon']
     demand_mask = (
@@ -235,7 +251,7 @@ def build_summary_table(data_frame):
     ], columns=week_cols)
     summary_df['week'] = ['Demand', 'Supply', 'SnD']
     summary_df = summary_df[['week'] + week_cols]
-    summary_df[week_cols] = summary_df[week_cols].round(2)
+    summary_df[week_cols] = summary_df[week_cols].round(0)
 
     if not mon_row.empty:
         date_row = mon_row[['week'] + week_cols].copy()
@@ -283,7 +299,7 @@ def display_summary_table(summary_df, heatmap=False):
         try:
             if pd.isna(value):
                 return ''
-            return f"{value:.2f}"
+            return f"{value:.0f}"
         except (TypeError, ValueError):
             return str(value) if value is not None else ''
 
@@ -332,6 +348,84 @@ def display_summary_table(summary_df, heatmap=False):
             **{'color': 'red', 'font-weight': 'bold'}
         )
     st.dataframe(styled, width='stretch')
+
+
+SUPPLY_SERIES = [
+    ('Regas/LNG',        'Regas',            '#3b7dd8'),
+    ('Local production', 'Production',       '#4caf50'),
+    ('NO pipeline flow', 'NO pipeline',      '#26c6da'),
+    ('North Africa flow','North Africa',     '#9575cd'),
+    ('Other flow',       'Other flow',       '#9e9e9e'),
+    # Legacy labels (files up to 20260727)
+    ('East pipeline flow',  'East pipeline', '#26c6da'),
+    ('South pipeline flow', 'South pipeline','#9575cd'),
+]
+DEMAND_SERIES = [
+    ('LDZ, ', 'LDZ',      '#f28e2b'),
+    ('GFP, ', 'GFP',      '#e6c229'),
+    ('Ind, ', 'Industry', '#e377c2'),
+]
+
+
+def plot_snd_balance(data_frame, mon_row, title, key=None):
+    """Stacked supply (up) vs demand (down) for all countries, W-8..W+6,
+    with the net balance (supply - demand) as a line. Honours the row
+    selections made in the tables below via filter_for_summary."""
+    data_frame = trim_weeks(data_frame)
+    mon_row = trim_weeks(mon_row) if mon_row is not None else mon_row
+    week_cols = [col for col in data_frame.columns if col.startswith('W')]
+    if mon_row is None or mon_row.empty or not week_cols:
+        st.info("No date row available for the balance chart.")
+        return
+    labels = mon_row.iloc[0][week_cols].astype(str).tolist()
+    x = [f"{w}<br>{d}" for w, d in zip(week_cols, labels)]
+
+    def numeric_rows(mask):
+        return data_frame.loc[mask, week_cols].apply(pd.to_numeric, errors='coerce')
+
+    fig = go.Figure()
+    supply_total = pd.Series(0.0, index=week_cols)
+    for row_label, name, colour in SUPPLY_SERIES:
+        vals = numeric_rows(data_frame['week'] == row_label).sum(numeric_only=True)
+        if (vals.fillna(0) == 0).all():
+            continue
+        supply_total = supply_total + vals.fillna(0)
+        fig.add_bar(x=x, y=vals, name=name, marker_color=colour,
+                    hovertemplate=f"{name}: %{{y:.0f}}<extra></extra>")
+
+    demand_total = pd.Series(0.0, index=week_cols)
+    for prefix, name, colour in DEMAND_SERIES:
+        mask = data_frame['week'].str.startswith(prefix) & ~data_frame['week'].str.contains('Total')
+        vals = numeric_rows(mask).sum(numeric_only=True)
+        if (vals.fillna(0) == 0).all():
+            continue
+        demand_total = demand_total + vals.fillna(0)
+        fig.add_bar(x=x, y=-vals, name=name, marker_color=colour,
+                    customdata=vals,
+                    hovertemplate=f"{name}: %{{customdata:.0f}}<extra></extra>")
+
+    balance = supply_total - demand_total
+    fig.add_scatter(x=x, y=balance, name='Balance (supply - demand)', mode='lines+markers',
+                    line=dict(color='#111111', width=2.5), marker=dict(size=7),
+                    hovertemplate="Balance: %{y:.0f}<extra></extra>")
+
+    if 'W0' in week_cols:
+        i = week_cols.index('W0')
+        fig.add_vrect(x0=i - 0.5, x1=i + 0.5, fillcolor='#f6c343', opacity=0.18,
+                      line_width=0, annotation_text='this week',
+                      annotation_position='top left')
+
+    fig.update_layout(
+        title=title, barmode='relative', bargap=0.15,
+        yaxis_title='mcm/d', xaxis_title=None,
+        legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='left', x=0),
+        margin=dict(l=40, r=20, t=80, b=40), height=480,
+        plot_bgcolor='white', hovermode='x unified',
+    )
+    fig.update_yaxes(zeroline=True, zerolinecolor='#888', zerolinewidth=1,
+                     gridcolor='#eee')
+    fig.update_xaxes(showgrid=False)
+    st.plotly_chart(fig, width='stretch', key=key)
 
 
 def render_week_tables(data_frame, label_prefix="", heatmap=False, mon_row=None, key_prefix=None):
@@ -407,8 +501,8 @@ def compute_delta(current, previous, current_raw, previous_raw):
 
     delta_wide = merged.pivot(index='week', columns='week_col', values='delta').reset_index()
     delta_wide = delta_wide[['week'] + current_week_cols]
-    delta_wide[current_week_cols] = delta_wide[current_week_cols].round(2)
-    return delta_wide
+    delta_wide[current_week_cols] = delta_wide[current_week_cols].round(0)
+    return trim_weeks(delta_wide)
 
 current_label = current_date.strftime('%Y-%m-%d')
 current_tab, previous_tab, delta_tab = st.tabs(['this week', 'previous week', 'delta'])
@@ -418,6 +512,9 @@ with current_tab:
     st.subheader('Summary')
     summary_df = build_summary_table(filter_for_summary(df))
     display_summary_table(summary_df)
+    plot_snd_balance(filter_for_summary(df), mon_row,
+                     f"EU7 + UK — supply (up) vs demand (down), {current_label}",
+                     key="chart_current")
     edited_ldz, edited_gfp, edited_industry, edited_supply, edited_injection = render_week_tables(df, mon_row=mon_row)
 
 # Every weekly file except the current one is a valid comparison target,
@@ -461,6 +558,11 @@ with previous_tab:
             prev_summary_df = build_summary_table(
                 filter_for_summary(prev_df, label_prefix="Previous ", key_prefix=key_prefix))
             display_summary_table(prev_summary_df)
+            plot_snd_balance(
+                filter_for_summary(prev_df, label_prefix="Previous ", key_prefix=key_prefix),
+                prev_mon_row,
+                f"EU7 + UK — supply (up) vs demand (down), {selected_prev_label}",
+                key=f"chart_prev_{selected_prev_path.name}")
             render_week_tables(prev_df, label_prefix="Previous ",
                                mon_row=prev_mon_row, key_prefix=key_prefix)
 
@@ -499,5 +601,12 @@ if st.button("Save Changes"):
     wide = pd.concat([mon_row, combined], ignore_index=True)
     totals = df[df['week'].str.contains('Total')]
     wide = pd.concat([wide, totals], ignore_index=True)
+    # Tables are shown from W-4 onward; put the hidden early weeks back from the file.
+    wide = wide.set_index('week')
+    original = raw_df.set_index('week')
+    for col in original.columns:
+        if col not in wide.columns:
+            wide[col] = original[col].reindex(wide.index)
+    wide = wide.reset_index()[list(raw_df.columns)]
     wide.to_csv(filename, index=False)
     st.success("Changes saved to file!")
